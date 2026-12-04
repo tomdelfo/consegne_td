@@ -10,6 +10,8 @@
 #   AUTH_TOKEN          recommended, Bearer token the Vibe connector must present
 #   GH_PODCAST_TOKEN    required only by the podcast_* tools: fine-grained GitHub
 #                       PAT with Contents Read/Write on the podcast repository
+#   MISTRAL_API_KEY     required only by podcast_episode_from_text: Mistral API
+#                       key used for the server-side Voxtral TTS synthesis
 #
 # Start command (Render/Fly/railway, PORT is provided by the platform):
 #   uvicorn telegram_mcp:app --host 0.0.0.0 --port $PORT
@@ -36,6 +38,18 @@ PODCAST_OWNER = "tomdelfo"
 PODCAST_REPO = "audio-notes"
 PODCAST_BRANCH = "main"
 PODCAST_SITE = "https://tomdelfo.github.io/audio-notes"
+
+# --- Server-side TTS synthesis (Voxtral) for podcast_episode_from_text ---
+MISTRAL_API_KEY = os.environ.get("MISTRAL_API_KEY", "")
+TTS_API = "https://api.mistral.ai/v1/audio/speech"
+TTS_MODEL = "voxtral-mini-tts-3-0"
+TTS_DEFAULT_VOICE = "voice_590"  # Harriet
+TTS_MAX_CHARS = 2500
+
+# MPEG-2 Layer III bitrate and sample-rate tables (same as mp3fix.py).
+BR_MPEG2 = {1: 8, 2: 16, 3: 24, 4: 32, 5: 40, 6: 48, 7: 56,
+            8: 64, 9: 80, 10: 96, 11: 112, 12: 128, 13: 144, 14: 160}
+SR_MPEG2 = {0: 22050, 1: 24000, 2: 16000}
 
 FEED_SKELETON = (
     '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -169,6 +183,171 @@ def _gh_get_text_file(path: str) -> tuple[str, str]:
     """Return (text, sha) of a text file in the podcast repo."""
     j = _gh("GET", _gh_contents_path(path))
     return base64.b64decode(j["content"]).decode("utf-8"), j["sha"]
+
+
+# --- Server-side TTS synthesis (port of synth.py / mp3fix.py) ---
+
+
+def _tts_split_chunks(text: str, max_len: int = TTS_MAX_CHARS) -> list[str]:
+    """Split TTS text into chunks of whole sentences (same logic as synth.py)."""
+    sentences = text.replace("\n", " ").split(". ")
+    chunks: list[str] = []
+    cur = ""
+    for s in sentences:
+        part = s if s.endswith(".") else s + "."
+        if len(cur) + len(part) + 1 > max_len and cur:
+            chunks.append(cur.strip())
+            cur = part
+        else:
+            cur = (cur + " " + part).strip() if cur else part
+        while len(cur) > max_len:
+            chunks.append(cur[:max_len])
+            cur = cur[max_len:]
+    if cur.strip():
+        chunks.append(cur.strip())
+    return chunks
+
+
+def _strip_id3(mp3: bytes) -> bytes:
+    if mp3[:3] == b"ID3":
+        size = (((mp3[6] & 0x7F) << 21) | ((mp3[7] & 0x7F) << 14)
+                | ((mp3[8] & 0x7F) << 7) | (mp3[9] & 0x7F))
+        return mp3[10 + size:]
+    return mp3
+
+
+def _tts_speak(chunk: str, voice: str) -> bytes:
+    """Synthesize one text chunk with the Mistral TTS API, with retries."""
+    body = {"model": TTS_MODEL, "input": chunk, "voice_id": voice,
+            "response_format": "mp3"}
+    headers = {"Authorization": "Bearer " + MISTRAL_API_KEY}
+    last_err: Exception = RuntimeError("TTS synthesis failed")
+    for attempt in range(3):
+        try:
+            r = requests.post(TTS_API, json=body, headers=headers, timeout=300)
+            if r.status_code >= 400:
+                last_err = RuntimeError(
+                    f"TTS HTTP {r.status_code}: {r.text[:200]}")
+            elif "json" in r.headers.get("Content-Type", ""):
+                return base64.b64decode(r.json()["audio_data"])
+            else:
+                return r.content
+        except (requests.RequestException, ValueError) as e:
+            last_err = e
+        if attempt < 2:
+            time.sleep(5 * (attempt + 1))
+    raise RuntimeError(f"TTS synthesis failed after 3 attempts: {last_err}")
+
+
+def _tts_synthesize(text: str, voice: str) -> bytes:
+    """Synthesize the full text chunk by chunk and concatenate the MP3s."""
+    if not MISTRAL_API_KEY:
+        raise RuntimeError("MISTRAL_API_KEY is not set on the server")
+    chunks = _tts_split_chunks(text.strip())
+    if not chunks:
+        raise RuntimeError("TTS text is empty")
+    out = b""
+    for i, c in enumerate(chunks):
+        audio = _tts_speak(c, voice)
+        if i > 0:
+            audio = _strip_id3(audio)
+        out += audio
+    return out
+
+
+def _mp3_xing_fix(data: bytes) -> tuple[bytes, int]:
+    """Port of mp3fix.py: prepend a Xing frame, return (mp3, duration seconds)."""
+    id3 = b""
+    i = 0
+    if data[:3] == b"ID3":
+        id3_len = (((data[6] & 0x7F) << 21) | ((data[7] & 0x7F) << 14)
+                   | ((data[8] & 0x7F) << 7) | (data[9] & 0x7F))
+        id3 = data[:10 + id3_len]
+        i = len(id3)
+    audio = data[i:]
+    offset = 0
+    frames = 0
+    audio_bytes = 0
+    sr = 22050
+    chain_ok = True
+    while offset < len(audio) - 4:
+        if audio[offset] == 0xFF and (audio[offset + 1] & 0xE0) == 0xE0:
+            b1, b2 = audio[offset + 1], audio[offset + 2]
+            ver = (b1 >> 3) & 3
+            layer = (b1 >> 1) & 3
+            br_i = (b2 >> 4) & 15
+            sr_i = (b2 >> 2) & 3
+            if ver == 2 and layer == 1 and br_i in BR_MPEG2 and sr_i in SR_MPEG2:
+                br = BR_MPEG2[br_i] * 1000
+                sr = SR_MPEG2[sr_i]
+                fl = 72 * br // sr + (1 if (b2 & 1) else 0)
+                frames += 1
+                audio_bytes += fl
+                offset += fl
+                continue
+        chain_ok = False
+        offset += 1
+    if frames == 0 or not chain_ok:
+        raise RuntimeError("synthesized MP3 is not a valid MPEG-2 Layer III chain")
+    duration = frames * 576 / sr
+    if len(audio) > 17 and audio[13:17] in (b"Xing", b"Info"):
+        return id3 + audio, int(round(duration))
+    avg_bps = audio_bytes * 8 / duration
+    best = min((b for b in BR_MPEG2.values() if 72 * b * 1000 // sr >= 29),
+               key=lambda b: abs(b * 1000 - avg_bps))
+    br_i = [k for k, v in BR_MPEG2.items() if v == best][0]
+    fl = 72 * best * 1000 // sr
+    frame = bytearray(fl)
+    frame[0:4] = bytes([0xFF, 0xF3, (br_i << 4), 0xC4])
+    frame[13:17] = b"Xing"
+    frame[17:21] = (3).to_bytes(4, "big")
+    frame[21:25] = frames.to_bytes(4, "big")
+    frame[25:29] = audio_bytes.to_bytes(4, "big")
+    return id3 + bytes(frame) + audio, int(round(duration))
+
+
+def _publish_episode(filename: str, title: str, pub_date: str,
+                     description: str, audio: bytes, duration: int) -> dict:
+    """Commit the MP3 to the repo, update feed.xml, return episode metadata."""
+    if not pub_date:
+        pub_date = time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime())
+    guid = filename[:-4]
+
+    _gh_put_file(f"episodes/{filename}", f"episode {filename}", audio)
+
+    try:
+        feed, _ = _gh_get_text_file("feed.xml")
+    except FileNotFoundError:
+        feed = FEED_SKELETON
+
+    if guid not in feed:
+        item_lines = [
+            "    <item>",
+            f"      <title>{_xml_escape(title)}</title>",
+            f"      <description>{_xml_escape(description or title)}</description>",
+            f"      <pubDate>{_xml_escape(pub_date)}</pubDate>",
+            f'      <guid isPermaLink="false">{_xml_escape(guid)}</guid>',
+            f'      <enclosure url="{PODCAST_SITE}/episodes/{filename}" '
+            f'length="{len(audio)}" type="audio/mpeg"/>',
+            f"      <itunes:duration>{duration if duration > 0 else 0}</itunes:duration>",
+            "      <itunes:episodeType>full</itunes:episodeType>",
+            "    </item>",
+        ]
+        item = "\n".join(item_lines) + "\n"
+        marker = "  </channel>"
+        if marker not in feed:
+            raise RuntimeError("feed.xml has an unexpected format: no </channel> marker")
+        feed = feed.replace(marker, item + marker, 1)
+        _gh_put_file("feed.xml", f"feed: add {guid}", feed.encode("utf-8"))
+
+    return {
+        "episode_url": f"{PODCAST_SITE}/episodes/{filename}",
+        "feed_url": f"{PODCAST_SITE}/feed.xml",
+        "guid": guid,
+        "bytes": len(audio),
+        "duration_seconds": duration,
+        "pub_date": pub_date,
+    }
 
 
 @mcp.tool
@@ -362,46 +541,41 @@ def podcast_publish(
             raise RuntimeError("upload session is empty")
         if not filename.endswith(".mp3"):
             raise RuntimeError("episode filename must end with .mp3")
-        if not pub_date:
-            pub_date = time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime())
-        guid = filename[:-4]
-
-        _gh_put_file(f"episodes/{filename}", f"episode {filename}", audio)
-
-        try:
-            feed, _ = _gh_get_text_file("feed.xml")
-        except FileNotFoundError:
-            feed = FEED_SKELETON
-
-        if guid not in feed:
-            item_lines = [
-                "    <item>",
-                f"      <title>{_xml_escape(title)}</title>",
-                f"      <description>{_xml_escape(description or title)}</description>",
-                f"      <pubDate>{_xml_escape(pub_date)}</pubDate>",
-                f'      <guid isPermaLink="false">{_xml_escape(guid)}</guid>',
-                f'      <enclosure url="{PODCAST_SITE}/episodes/{filename}" '
-                f'length="{len(audio)}" type="audio/mpeg"/>',
-                f"      <itunes:duration>{duration if duration > 0 else 0}</itunes:duration>",
-                "      <itunes:episodeType>full</itunes:episodeType>",
-                "    </item>",
-            ]
-            item = "\n".join(item_lines) + "\n"
-            marker = "  </channel>"
-            if marker not in feed:
-                raise RuntimeError("feed.xml has an unexpected format: no </channel> marker")
-            feed = feed.replace(marker, item + marker, 1)
-            _gh_put_file("feed.xml", f"feed: add {guid}", feed.encode("utf-8"))
-
-        return {
-            "episode_url": f"{PODCAST_SITE}/episodes/{filename}",
-            "feed_url": f"{PODCAST_SITE}/feed.xml",
-            "guid": guid,
-            "bytes": len(audio),
-            "pub_date": pub_date,
-        }
+        return _publish_episode(filename, title, pub_date, description, audio, duration)
     finally:
         _sessions.pop(session_id, None)
+
+
+@mcp.tool
+def podcast_episode_from_text(
+    text: str,
+    filename: str,
+    title: str,
+    pub_date: str = "",
+    description: str = "",
+    voice_id: str = "",
+) -> dict:
+    """Synthesize an MP3 from TTS text on the server and publish it as a podcast episode.
+
+    Preferred over podcast_upload_* for episodes: only the text (a few KB)
+    travels through the conversation. The MP3 is synthesized server-side with
+    the Mistral TTS API (MISTRAL_API_KEY in the server environment), gets a
+    Xing duration header, and is published to GitHub Pages directly.
+
+    text: full TTS text, plain text with real accented characters.
+    filename: MP3 name in the repo, e.g. riepilogo-newsletter-2026-12-05.mp3
+    title: episode title shown in podcast apps.
+    pub_date: RFC 822 date string; empty = now.
+    description: short episode summary.
+    voice_id: empty = voice_590 (Harriet).
+    """
+    if "/" in filename or "\\" in filename or ".." in filename:
+        raise RuntimeError("invalid episode filename")
+    if not filename.endswith(".mp3"):
+        raise RuntimeError("episode filename must end with .mp3")
+    voice = (voice_id or "").strip() or TTS_DEFAULT_VOICE
+    audio, duration = _mp3_xing_fix(_tts_synthesize(text, voice))
+    return _publish_episode(filename, title, pub_date, description, audio, duration)
 
 
 # --- ASGI app with Bearer authentication ---
