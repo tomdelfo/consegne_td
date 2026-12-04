@@ -1,4 +1,4 @@
-# Telegram MCP server (single file) for the Vibe Work custom connector.
+# Telegram + Podcast MCP server (single file) for the Vibe Work custom connector.
 #
 # requirements.txt:
 #   fastmcp>=2.3
@@ -8,6 +8,8 @@
 #   TELEGRAM_BOT_TOKEN  required, token of the Telegram bot
 #   TELEGRAM_CHAT_ID    optional, default chat id used when a tool omits chat_id
 #   AUTH_TOKEN          recommended, Bearer token the Vibe connector must present
+#   GH_PODCAST_TOKEN    required only by the podcast_* tools: fine-grained GitHub
+#                       PAT with Contents Read/Write on the podcast repository
 #
 # Start command (Render/Fly/railway, PORT is provided by the platform):
 #   uvicorn telegram_mcp:app --host 0.0.0.0 --port $PORT
@@ -26,6 +28,34 @@ BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 DEFAULT_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 AUTH_TOKEN = os.environ.get("AUTH_TOKEN", "")
 API = "https://api.telegram.org/bot" + BOT_TOKEN
+
+# --- Podcast publishing (GitHub Pages) ---
+GH_PODCAST_TOKEN = os.environ.get("GH_PODCAST_TOKEN", "")
+GH_API_URL = "https://api.github.com"
+PODCAST_OWNER = "tomdelfo"
+PODCAST_REPO = "audio-notes"
+PODCAST_BRANCH = "main"
+PODCAST_SITE = "https://tomdelfo.github.io/audio-notes"
+
+FEED_SKELETON = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" '
+    'xmlns:content="http://purl.org/rss/1.0/modules/content/">\n'
+    "  <channel>\n"
+    "    <title>Riepiloghi</title>\n"
+    f"    <link>{PODCAST_SITE}/</link>\n"
+    "    <language>it</language>\n"
+    "    <copyright>Tommaso Delfanti</copyright>\n"
+    "    <description>Riepiloghi vocali delle newsletter e delle notizie "
+    "sull'intelligenza artificiale, generati con voce sintetica.</description>\n"
+    "    <itunes:author>Tommaso Delfanti</itunes:author>\n"
+    "    <itunes:summary>Riepiloghi vocali delle newsletter e delle notizie "
+    "sull'intelligenza artificiale.</itunes:summary>\n"
+    '    <itunes:category text="News"/>\n'
+    "    <itunes:explicit>false</itunes:explicit>\n"
+    "  </channel>\n"
+    "</rss>\n"
+)
 
 MAX_SESSION_BYTES = 64 * 1024 * 1024
 SESSION_TTL_SECONDS = 30 * 60
@@ -79,6 +109,66 @@ def _prune_sessions() -> None:
     stale = [k for k, v in _sessions.items() if now - v["last_used"] > SESSION_TTL_SECONDS]
     for k in stale:
         _sessions.pop(k, None)
+
+
+# --- GitHub helpers for the podcast tools ---
+
+def _xml_escape(s: str) -> str:
+    return (
+        s.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+def _gh(method: str, path: str, json_body: dict | None = None) -> dict:
+    """Call the GitHub REST API with GH_PODCAST_TOKEN, raising on failure."""
+    if not GH_PODCAST_TOKEN:
+        raise RuntimeError("GH_PODCAST_TOKEN is not set on the server")
+    url = f"{GH_API_URL}{path}"
+    headers = {
+        "Authorization": f"Bearer {GH_PODCAST_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    try:
+        if json_body is not None:
+            r = requests.request(method, url, headers=headers, json=json_body, timeout=120)
+        else:
+            r = requests.request(method, url, headers=headers, timeout=120)
+    except requests.RequestException as e:
+        raise RuntimeError(f"network error calling GitHub {path}: {e}") from e
+    if r.status_code == 404:
+        raise FileNotFoundError(path)
+    if r.status_code >= 400:
+        raise RuntimeError(f"GitHub {method} {path} failed, HTTP {r.status_code}: {r.text[:300]}")
+    return r.json() if r.content else {}
+
+
+def _gh_contents_path(path: str) -> str:
+    return f"/repos/{PODCAST_OWNER}/{PODCAST_REPO}/contents/{path}?ref={PODCAST_BRANCH}"
+
+
+def _gh_put_file(path: str, message: str, data: bytes) -> dict:
+    """Create or update a file in the podcast repo via the contents API."""
+    body: dict = {
+        "message": message,
+        "content": base64.b64encode(data).decode(),
+        "branch": PODCAST_BRANCH,
+    }
+    try:
+        existing = _gh("GET", _gh_contents_path(path))
+        body["sha"] = existing["sha"]
+    except FileNotFoundError:
+        pass
+    return _gh("PUT", _gh_contents_path(path), body)
+
+
+def _gh_get_text_file(path: str) -> tuple[str, str]:
+    """Return (text, sha) of a text file in the podcast repo."""
+    j = _gh("GET", _gh_contents_path(path))
+    return base64.b64decode(j["content"]).decode("utf-8"), j["sha"]
 
 
 @mcp.tool
@@ -207,6 +297,111 @@ def discard_upload(session_id: str) -> dict:
     """Discard an upload session without sending."""
     _sessions.pop(session_id, None)
     return {"discarded": True}
+
+
+# --- Podcast tools: publish episodes on GitHub Pages ---
+
+
+@mcp.tool
+def podcast_upload_start(filename: str) -> dict:
+    """Start a chunked upload for a podcast episode.
+
+    filename: name the MP3 will have in the repo, e.g. riepilogo-newsletter-2026-12-05.mp3
+    """
+    if "/" in filename or "\\" in filename or ".." in filename:
+        raise RuntimeError("invalid episode filename")
+    _prune_sessions()
+    session_id = uuid.uuid4().hex
+    _sessions[session_id] = {
+        "data": bytearray(),
+        "last_used": time.time(),
+        "podcast_filename": filename,
+    }
+    return {"session_id": session_id, "filename": filename}
+
+
+@mcp.tool
+def podcast_upload_chunk(session_id: str, data_b64: str) -> dict:
+    """Append one base64 chunk (about 600 KB of base64 per chunk) to a podcast upload."""
+    s = _session(session_id)
+    if "podcast_filename" not in s:
+        raise RuntimeError("session is not a podcast upload")
+    chunk = _decode_b64(data_b64)
+    if len(s["data"]) + len(chunk) > MAX_SESSION_BYTES:
+        raise RuntimeError("upload session exceeds size limit")
+    s["data"] += chunk
+    return {"session_id": session_id, "bytes_received": len(s["data"])}
+
+
+@mcp.tool
+def podcast_publish(
+    session_id: str,
+    title: str,
+    pub_date: str = "",
+    duration: int = 0,
+    description: str = "",
+) -> dict:
+    """Publish the uploaded MP3 as a podcast episode and update the RSS feed.
+
+    title: episode title shown in podcast apps.
+    pub_date: RFC 822 date string; empty = now.
+    duration: episode duration in seconds (from mp3fix).
+    description: short episode summary.
+
+    The MP3 is committed to episodes/<filename> and feed.xml is updated in the
+    podcast repository; GitHub Pages serves both. Re-publishing the same
+    filename updates the audio but does not duplicate the feed item.
+    """
+    s = _session(session_id)
+    if "podcast_filename" not in s:
+        raise RuntimeError("session is not a podcast upload")
+    filename = s["podcast_filename"]
+    audio = bytes(s["data"])
+    try:
+        if not audio:
+            raise RuntimeError("upload session is empty")
+        if not filename.endswith(".mp3"):
+            raise RuntimeError("episode filename must end with .mp3")
+        if not pub_date:
+            pub_date = time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime())
+        guid = filename[:-4]
+
+        _gh_put_file(f"episodes/{filename}", f"episode {filename}", audio)
+
+        try:
+            feed, _ = _gh_get_text_file("feed.xml")
+        except FileNotFoundError:
+            feed = FEED_SKELETON
+
+        if guid not in feed:
+            item_lines = [
+                "    <item>",
+                f"      <title>{_xml_escape(title)}</title>",
+                f"      <description>{_xml_escape(description or title)}</description>",
+                f"      <pubDate>{_xml_escape(pub_date)}</pubDate>",
+                f'      <guid isPermaLink="false">{_xml_escape(guid)}</guid>',
+                f'      <enclosure url="{PODCAST_SITE}/episodes/{filename}" '
+                f'length="{len(audio)}" type="audio/mpeg"/>',
+                f"      <itunes:duration>{duration if duration > 0 else 0}</itunes:duration>",
+                "      <itunes:episodeType>full</itunes:episodeType>",
+                "    </item>",
+            ]
+            item = "\n".join(item_lines) + "\n"
+            marker = "  </channel>"
+            if marker not in feed:
+                raise RuntimeError("feed.xml has an unexpected format: no </channel> marker")
+            feed = feed.replace(marker, item + marker, 1)
+            _gh_put_file("feed.xml", f"feed: add {guid}", feed.encode("utf-8"))
+
+        return {
+            "episode_url": f"{PODCAST_SITE}/episodes/{filename}",
+            "feed_url": f"{PODCAST_SITE}/feed.xml",
+            "guid": guid,
+            "bytes": len(audio),
+            "pub_date": pub_date,
+        }
+    finally:
+        _sessions.pop(session_id, None)
 
 
 # --- ASGI app with Bearer authentication ---
