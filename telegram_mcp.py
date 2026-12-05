@@ -216,6 +216,25 @@ def _strip_id3(mp3: bytes) -> bytes:
     return mp3
 
 
+def _strip_leading_xing(audio: bytes) -> bytes:
+    """Remove a leading Xing/Info frame (each TTS API response carries one
+    declaring only that chunk's duration; left in place it makes podcast apps
+    stop playback at the first chunk's length)."""
+    if len(audio) < 21 or audio[13:17] not in (b"Xing", b"Info"):
+        return audio
+    if audio[0] != 0xFF or (audio[1] & 0xE0) != 0xE0:
+        return audio
+    b1, b2 = audio[1], audio[2]
+    ver = (b1 >> 3) & 3
+    layer = (b1 >> 1) & 3
+    br_i = (b2 >> 4) & 15
+    sr_i = (b2 >> 2) & 3
+    if ver != 2 or layer != 1 or br_i not in BR_MPEG2 or sr_i not in SR_MPEG2:
+        return audio
+    fl = 72 * BR_MPEG2[br_i] * 1000 // SR_MPEG2[sr_i] + (1 if (b2 & 1) else 0)
+    return audio[fl:]
+
+
 def _tts_speak(chunk: str, voice: str) -> bytes:
     """Synthesize one text chunk with the Mistral TTS API, with retries."""
     body = {"model": TTS_MODEL, "input": chunk, "voice_id": voice,
@@ -240,23 +259,27 @@ def _tts_speak(chunk: str, voice: str) -> bytes:
 
 
 def _tts_synthesize(text: str, voice: str) -> bytes:
-    """Synthesize the full text chunk by chunk and concatenate the MP3s."""
+    """Synthesize the full text chunk by chunk and concatenate the MP3s.
+
+    Every API response is stripped of its ID3 tag and of its Xing/Info frame
+    (which declares only that chunk's duration), so the concatenated audio
+    gets exactly one Xing header from _mp3_xing_fix.
+    """
     if not MISTRAL_API_KEY:
         raise RuntimeError("MISTRAL_API_KEY is not set on the server")
     chunks = _tts_split_chunks(text.strip())
     if not chunks:
         raise RuntimeError("TTS text is empty")
     out = b""
-    for i, c in enumerate(chunks):
-        audio = _tts_speak(c, voice)
-        if i > 0:
-            audio = _strip_id3(audio)
-        out += audio
+    for c in chunks:
+        out += _strip_leading_xing(_strip_id3(_tts_speak(c, voice)))
     return out
 
 
 def _mp3_xing_fix(data: bytes) -> tuple[bytes, int]:
-    """Port of mp3fix.py: prepend a Xing frame, return (mp3, duration seconds)."""
+    """Port of mp3fix.py, hardened: strip any leading Xing/Info frame, count
+    the real frames and prepend exactly one Xing header for the whole file.
+    Return (mp3, duration seconds)."""
     id3 = b""
     i = 0
     if data[:3] == b"ID3":
@@ -264,7 +287,7 @@ def _mp3_xing_fix(data: bytes) -> tuple[bytes, int]:
                    | ((data[8] & 0x7F) << 7) | (data[9] & 0x7F))
         id3 = data[:10 + id3_len]
         i = len(id3)
-    audio = data[i:]
+    audio = _strip_leading_xing(data[i:])
     offset = 0
     frames = 0
     audio_bytes = 0
@@ -290,8 +313,6 @@ def _mp3_xing_fix(data: bytes) -> tuple[bytes, int]:
     if frames == 0 or not chain_ok:
         raise RuntimeError("synthesized MP3 is not a valid MPEG-2 Layer III chain")
     duration = frames * 576 / sr
-    if len(audio) > 17 and audio[13:17] in (b"Xing", b"Info"):
-        return id3 + audio, int(round(duration))
     avg_bps = audio_bytes * 8 / duration
     best = min((b for b in BR_MPEG2.values() if 72 * b * 1000 // sr >= 29),
                key=lambda b: abs(b * 1000 - avg_bps))
@@ -559,8 +580,9 @@ def podcast_episode_from_text(
 
     Preferred over podcast_upload_* for episodes: only the text (a few KB)
     travels through the conversation. The MP3 is synthesized server-side with
-    the Mistral TTS API (MISTRAL_API_KEY in the server environment), gets a
-    Xing duration header, and is published to GitHub Pages directly.
+    the Mistral TTS API (MISTRAL_API_KEY in the server environment), cleaned
+    of the per-chunk ID3/Xing headers, given a single correct Xing duration
+    header, and published to GitHub Pages directly.
 
     text: full TTS text, plain text with real accented characters.
     filename: MP3 name in the repo, e.g. riepilogo-newsletter-2026-12-05.mp3
