@@ -20,6 +20,8 @@
 import base64
 import binascii
 import os
+import re
+import textwrap
 import time
 import uuid
 
@@ -598,6 +600,163 @@ def podcast_episode_from_text(
     voice = (voice_id or "").strip() or TTS_DEFAULT_VOICE
     audio, duration = _mp3_xing_fix(_tts_synthesize(text, voice))
     return _publish_episode(filename, title, pub_date, description, audio, duration)
+
+
+
+
+# --- Server-side PDF generation (port of mkpdf.py) for send_pdf_from_text ---
+
+
+def _fnv1a(data: bytes) -> int:
+    """FNV-1a 32-bit hash of raw bytes (same hash the pipelines compute)."""
+    h = 2166136261
+    for b in data:
+        h ^= b
+        h = (h * 16777619) & 0xFFFFFFFF
+    return h
+
+
+def _build_pdf(text: str) -> tuple[bytes, int]:
+    """Port of mkpdf.py: render markdown/plain text to a simple Helvetica PDF.
+
+    Pure stdlib: WinAnsi encoding, A4, Helvetica/Helvetica-Bold. Identical
+    output to the pipeline-side mkpdf.py for the same input text.
+    Return (pdf_bytes, page_count).
+    """
+    W, H = 595, 842  # A4 in punti
+    ML, MR, MT, MB = 50, 50, 60, 55
+    MAXW = W - ML - MR
+
+    REPL = {"\u2014": "-", "\u2013": "-", "\u2018": "'", "\u2019": "'",
+            "\u201c": '"', "\u201d": '"', "\u00ab": '"', "\u00bb": '"',
+            "\u2026": "...", "\u20ac": "euro ", "\u2022": "-",
+            "\u00a0": " ", "\u2192": "->", "\u2190": "<-"}
+
+    def sanitize(s):
+        for k, v in REPL.items():
+            s = s.replace(k, v)
+        return s.encode("latin-1", "replace").decode("latin-1")
+
+    def esc(s):
+        return s.replace("\\", r"\\").replace("(", r"\(").replace(")", r"\)")
+
+    def clean_inline(s):
+        s = s.replace("**", "").replace("__", "")
+        return re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", s)
+
+    src = text.splitlines()
+    pages = []  # lista di content stream (liste di stringhe)
+    cur = []
+    state = {"y": H - MT}
+
+    def newpage():
+        pages.append(cur[:] if cur else [""])
+        cur.clear()
+        state["y"] = H - MT
+
+    def put(txt, size, bold, gap_after):
+        char_w = size * 0.5
+        max_chars = max(10, int(MAXW / char_w))
+        lines = textwrap.wrap(txt, width=max_chars) or [""]
+        for ln in lines:
+            if state["y"] - (size + 2) < MB:
+                newpage()
+            f = "/F2" if bold else "/F1"
+            cur.append(f"BT {f} {size} Tf {ML} {state['y']:.1f} Td ({esc(ln)}) Tj ET")
+            state["y"] -= size + 2
+        state["y"] -= gap_after
+
+    for raw in src:
+        line = raw.rstrip()
+        if not line.strip():
+            state["y"] -= 6
+            continue
+        if line.startswith("# "):
+            put(sanitize(clean_inline(line[2:]).strip()), 16, True, 6)
+        elif line.startswith("## "):
+            put(sanitize(clean_inline(line[3:]).strip()), 13, True, 4)
+        elif line.startswith("### "):
+            put(sanitize(clean_inline(line[4:]).strip()), 11, True, 3)
+        elif line.lstrip().startswith(("- ", "* ")):
+            put("- " + sanitize(clean_inline(line.lstrip()[2:]).strip()), 11, False, 3)
+        else:
+            put(sanitize(clean_inline(line).strip()), 11, False, 3)
+    if cur:
+        pages.append(cur[:])
+
+    n_pages = len(pages)
+    objs = []
+    page_ids = [5 + 2 * i for i in range(n_pages)]
+    kids = " ".join(f"{pid} 0 R" for pid in page_ids)
+    objs.append("<< /Type /Catalog /Pages 2 0 R >>")
+    objs.append(f"<< /Type /Pages /Kids [{kids}] /Count {n_pages} >>")
+    objs.append("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    objs.append("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>")
+    for i, cont in enumerate(pages):
+        stream = "\n".join(cont)
+        objs.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {W} {H}] "
+                    f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {6 + 2*i} 0 R >>")
+        objs.append(f"<< /Length {len(stream.encode('latin-1'))} >>\nstream\n{stream}\nendstream")
+
+    buf = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = []
+    for n, o in enumerate(objs, start=1):
+        offsets.append(len(buf))
+        buf.extend(f"{n} 0 obj\n{o}\nendobj\n".encode("latin-1"))
+    xref = len(buf)
+    buf.extend(f"xref\n0 {len(objs)+1}\n".encode())
+    buf.extend(b"0000000000 65535 f \n")
+    for off in offsets:
+        buf.extend(f"{off:010d} 00000 n \n".encode())
+    buf.extend(f"trailer\n<< /Size {len(objs)+1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+    return bytes(buf), n_pages
+
+
+@mcp.tool
+def send_pdf_from_text(
+    text: str,
+    filename: str,
+    caption: str = "",
+    chat_id: str = "",
+    expected_fnv: int = 0,
+) -> dict:
+    """Build a PDF from markdown text on the server and send it as a Telegram document.
+
+    Preferred over send_document / upload_start / upload_chunk for PDFs: only
+    the text (a few KB) travels through the conversation. The PDF is generated
+    server-side with the same renderer as the pipeline's mkpdf.py (pure stdlib,
+    Helvetica, A4) and sent directly with the Bot API.
+
+    text: full markdown source of the PDF.
+    filename: document name shown in Telegram, must end with .pdf,
+        e.g. riepilogo-news-ai-2026-12-11.pdf
+    caption: optional caption (max 1024 chars).
+    chat_id: omitted = default chat.
+    expected_fnv: optional FNV-1a 32-bit hash of the UTF-8 bytes of text.
+        When non-zero, the server recomputes the hash of the received text
+        and refuses to send anything if it does not match.
+    """
+    if "/" in filename or "\\" in filename or ".." in filename:
+        raise RuntimeError("invalid document filename")
+    if not filename.endswith(".pdf"):
+        raise RuntimeError("document filename must end with .pdf")
+    if not text.strip():
+        raise RuntimeError("PDF text is empty")
+    if expected_fnv:
+        actual = _fnv1a(text.encode("utf-8"))
+        if actual != expected_fnv:
+            raise RuntimeError(
+                f"text hash mismatch: expected {expected_fnv}, got {actual}; "
+                "refusing to build and send the PDF")
+    pdf, n_pages = _build_pdf(text)
+    params = {"chat_id": _chat(chat_id)}
+    if caption:
+        params["caption"] = caption[:1024]
+    files = {"document": (filename, pdf, "application/pdf")}
+    result = _api("sendDocument", params, files)
+    result["pages"] = n_pages
+    result["pdf_bytes"] = len(pdf)
+    return result
 
 
 # --- ASGI app with Bearer authentication ---
