@@ -788,6 +788,18 @@ class BearerAuthMiddleware:
                     {"type": "http.response.body", "body": b'{"error":"unauthorized"}'}
                 )
                 return
+        # Keep-alive endpoint per cron-job.org (wakeup Render): dopo il check
+        # Bearer risponde 200 "ok" senza side effect su Telegram.
+        if scope.get("path") == "/ping":
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [(b"content-type", b"text/plain; charset=utf-8")],
+                }
+            )
+            await send({"type": "http.response.body", "body": b"ok"})
+            return
         await self.app(scope, receive, send)
 
 
@@ -798,15 +810,3 @@ if __name__ == "__main__":
     import uvicorn
 
     uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 8000)))
-# Keep-alive endpoint per cron-job.org (wakeup Render): dopo il check 
-# Bearer risponde 200 "ok" senza side effect su Telegram.
-if scope.get("path") == "/ping":
-    await send(
-        {
-        "type": "http.response.start",
-        "status": 200,
-        "headers": [(b"content-type", b"text/plain; charset=utf-8")],
-        }
-        )
-    await send({"type": "http.response.body", "body": b"ok"})
-return
