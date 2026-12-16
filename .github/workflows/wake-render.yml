@@ -1,13 +1,14 @@
 name: wake-render-consegne-td
 # Keep-alive del dyno Render (piano free) solo nella finestra 05:00-08:00 Europe/Rome
 # (04:00-07:00 UTC in dicembre, UTC+1). Fuori finestra il dyno puo' addormentarsi.
-# --max-time 300: la richiesta resta appesa abbastanza da completare il cold start
-# (il cronjob di Render ha timeout max 30 s e non riesce a svegliare il dyno da solo).
+# Ogni 10 minuti: --max-time 300 + UN SOLO retry restano dentro i 10 minuti, cosi'
+# la chiamata non si sovrappone a quella siguiente. Il cronjob di Render ha
+# timeout max 30 s e da solo non riesce a completare il cold start.
 
 on:
   schedule:
-    # 05:00-07:55 ora italiana (ogni 5 minuti)
-    - cron: "*/5 4-6 * * *"
+    # 05:00-07:50 ora italiana (ogni 10 minuti)
+    - cron: "*/10 4-6 * * *"
     # 08:00 ora italiana
     - cron: "0 7 * * *"
   workflow_dispatch:
@@ -15,10 +16,10 @@ on:
 jobs:
   ping:
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 11
     steps:
       - name: Health check / wake dyno
         run: |
-          curl -sS --max-time 300 --retry 3 --retry-delay 10 \
+          curl -sS --max-time 300 --retry 1 --retry-delay 5 \
             -o /dev/null -w "HTTP %{http_code} in %{time_total}s\n" \
             https://consegne-td.onrender.com/health
