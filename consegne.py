@@ -771,6 +771,19 @@ class BearerAuthMiddleware:
         self.app = app
 
     async def __call__(self, scope, receive, send):
+        # Keep-alive endpoint per il cronjob di Render (wakeup dyno): risponde
+        # 200 "ok" senza side effect e SENZA richiedere il Bearer token, cosi' la
+        # chiamata del cronjob sveglia il servizio anche senza credenziali.
+        if scope.get("path") in ("/ping", "/health"):
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [(b"content-type", b"text/plain; charset=utf-8")],
+                }
+            )
+            await send({"type": "http.response.body", "body": b"ok"})
+            return
         if scope["type"] == "http" and AUTH_TOKEN:
             headers = {
                 k.decode("latin-1").lower(): v.decode("latin-1")
@@ -788,18 +801,6 @@ class BearerAuthMiddleware:
                     {"type": "http.response.body", "body": b'{"error":"unauthorized"}'}
                 )
                 return
-        # Keep-alive endpoint per cron-job.org (wakeup Render): dopo il check
-        # Bearer risponde 200 "ok" senza side effect su Telegram.
-        if scope.get("path") == "/ping":
-            await send(
-                {
-                    "type": "http.response.start",
-                    "status": 200,
-                    "headers": [(b"content-type", b"text/plain; charset=utf-8")],
-                }
-            )
-            await send({"type": "http.response.body", "body": b"ok"})
-            return
         await self.app(scope, receive, send)
 
 
