@@ -3,6 +3,7 @@
 # requirements.txt:
 #   fastmcp>=2.3
 #   requests>=2.31
+#   lameenc>=1.8
 #
 # Environment variables (set them on the host, never in this file):
 #   TELEGRAM_BOT_TOKEN  required, token of the Telegram bot
@@ -17,16 +18,26 @@
 #   uvicorn telegram_mcp:app --host 0.0.0.0 --port $PORT
 # or simply: python consegne.py
 
+import array
 import base64
 import binascii
+import io
+import math
 import os
 import re
+import sys
 import textwrap
 import time
 import uuid
+import wave
 
 import requests
 from fastmcp import FastMCP
+
+try:
+    import lameenc
+except ImportError:
+    lameenc = None  # encoder LAME assente: la normalizzazione WAV->MP3 non e' disponibile
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 DEFAULT_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
@@ -47,6 +58,8 @@ TTS_API = "https://api.mistral.ai/v1/audio/speech"
 TTS_MODEL = "voxtral-mini-tts-3-0"
 TTS_DEFAULT_VOICE = "voice_590"  # Harriet
 TTS_MAX_CHARS = 2500
+NORM_TARGET_DB = -1.0  # picco cible della normalizzazione (dBFS)
+NORM_MP3_BITRATE = 64  # kbps per canale nell'MP3 codificato con LAME
 
 # MPEG-2 Layer III bitrate and sample-rate tables (same as mp3fix.py).
 BR_MPEG2 = {1: 8, 2: 16, 3: 24, 4: 32, 5: 40, 6: 48, 7: 56,
@@ -237,10 +250,11 @@ def _strip_leading_xing(audio: bytes) -> bytes:
     return audio[fl:]
 
 
-def _tts_speak(chunk: str, voice: str) -> bytes:
-    """Synthesize one text chunk with the Mistral TTS API, with retries."""
+def _tts_speak(chunk: str, voice: str, fmt: str = "mp3") -> bytes:
+    """Synthesize one text chunk with the Mistral TTS API, with retries.
+    fmt: "mp3" (default) or "wav" (PCM 16-bit, used for normalization)."""
     body = {"model": TTS_MODEL, "input": chunk, "voice_id": voice,
-            "response_format": "mp3"}
+            "response_format": fmt}
     headers = {"Authorization": "Bearer " + MISTRAL_API_KEY}
     last_err: Exception = RuntimeError("TTS synthesis failed")
     for attempt in range(3):
@@ -276,6 +290,102 @@ def _tts_synthesize(text: str, voice: str) -> bytes:
     for c in chunks:
         out += _strip_leading_xing(_strip_id3(_tts_speak(c, voice)))
     return out
+
+
+# --- Normalizzazione a -1 dBFS: sintesi WAV, misura del picco, guadagno PCM, ---
+# --- codifica MP3 con LAME (lameenc). Una sola chiamata TTS per chunk.     ---
+
+
+def _wav_to_pcm(wav_bytes: bytes) -> tuple[bytes, int, int]:
+    """Return (pcm 16-bit, sample_rate, channels) from a WAV byte string."""
+    w = wave.open(io.BytesIO(wav_bytes))
+    if w.getsampwidth() != 2 or w.getcomptype() != "NONE":
+        raise RuntimeError("formato WAV inatteso (atteso PCM 16-bit non compresso)")
+    pcm = w.readframes(w.getnframes())
+    return pcm, w.getframerate(), w.getnchannels()
+
+
+def _pcm_samples(pcm: bytes) -> array.array:
+    """Decode little-endian 16-bit PCM into an array of signed samples."""
+    arr = array.array("h")
+    arr.frombytes(pcm)
+    if sys.byteorder == "big":
+        arr.byteswap()
+    return arr
+
+
+def _pcm_peak_db(pcm: bytes) -> float:
+    """Peak level of 16-bit PCM in dBFS (0 dBFS = full scale)."""
+    peak = 0
+    for v in _pcm_samples(pcm):
+        a = -v if v < 0 else v
+        if a > peak:
+            peak = a
+    if peak == 0:
+        return -99.0
+    return 20 * math.log10(peak / 32768)
+
+
+def _pcm_apply_gain(pcm: bytes, gain_db: float) -> bytes:
+    """Apply a gain in dB to 16-bit PCM, clamping to the valid range."""
+    factor = 10 ** (gain_db / 20)
+    out = array.array("h", (max(-32768, min(32767, int(round(v * factor))))
+                            for v in _pcm_samples(pcm)))
+    if sys.byteorder == "big":
+        out.byteswap()
+    return out.tobytes()
+
+
+def _pcm_encode_mp3(pcm: bytes, sample_rate: int, channels: int) -> bytes:
+    """Encode 16-bit PCM to MP3 with LAME. LAME writes its own Xing/Info
+    header with the correct duration of the whole stream."""
+    if lameenc is None:
+        raise RuntimeError("lameenc non installato sul server")
+    enc = lameenc.Encoder()
+    enc.set_bit_rate(NORM_MP3_BITRATE * channels)
+    enc.set_in_sample_rate(sample_rate)
+    enc.set_channels(channels)
+    enc.set_quality(2)  # 2 = alta qualita', 7 = veloce
+    return enc.encode(pcm) + enc.flush()
+
+
+def _tts_synthesize_normalized(text: str, voice: str) -> tuple[bytes, int, dict]:
+    """Synthesize the text as WAV chunks, measure the peak on the actual
+    audio, apply the gain needed to reach NORM_TARGET_DB and encode one MP3.
+
+    Unlike the twin-WAV approach of norm.py, the peak is measured on the very
+    same audio that gets published, so no safety margin is needed and only one
+    TTS call per chunk is made. Return (mp3, duration_seconds, info).
+    Raises on any failure: the caller falls back to the unnormalized path.
+    """
+    if not MISTRAL_API_KEY:
+        raise RuntimeError("MISTRAL_API_KEY is not set on the server")
+    if lameenc is None:
+        raise RuntimeError("lameenc non installato: normalizzazione non disponibile")
+    chunks = _tts_split_chunks(text.strip())
+    if not chunks:
+        raise RuntimeError("TTS text is empty")
+    pcms: list[bytes] = []
+    sample_rate = 0
+    channels = 0
+    peak = -99.0
+    for c in chunks:
+        pcm, sr, ch = _wav_to_pcm(_tts_speak(c, voice, fmt="wav"))
+        if sample_rate and (sr != sample_rate or ch != channels):
+            raise RuntimeError("chunk WAV con sample rate/canali incoerenti")
+        sample_rate, channels = sr, ch
+        peak = max(peak, _pcm_peak_db(pcm))
+        pcms.append(pcm)
+    gain_db = NORM_TARGET_DB - peak
+    pcm_all = b"".join(_pcm_apply_gain(p, gain_db) for p in pcms)
+    mp3 = _pcm_encode_mp3(pcm_all, sample_rate, channels)
+    total_samples = len(pcm_all) // (2 * channels)
+    duration = int(round(total_samples / sample_rate))
+    info = {"normalized": True, "peak_db_before": round(peak, 2),
+            "gain_db": round(gain_db, 2), "target_db": NORM_TARGET_DB,
+            "sample_rate": sample_rate, "channels": channels,
+            "bitrate_kbps": NORM_MP3_BITRATE * channels}
+    return mp3, duration, info
 
 
 def _mp3_xing_fix(data: bytes) -> tuple[bytes, int]:
@@ -582,9 +692,16 @@ def podcast_episode_from_text(
 
     Preferred over podcast_upload_* for episodes: only the text (a few KB)
     travels through the conversation. The MP3 is synthesized server-side with
-    the Mistral TTS API (MISTRAL_API_KEY in the server environment), cleaned
-    of the per-chunk ID3/Xing headers, given a single correct Xing duration
-    header, and published to GitHub Pages directly.
+    the Mistral TTS API (MISTRAL_API_KEY in the server environment) and
+    published to GitHub Pages directly.
+
+    Normalization (dal 22/12/2026): the text is synthesized as WAV, the peak
+    is measured on the actual audio, the gain to reach -1 dBFS is applied to
+    the PCM samples and the MP3 is encoded locally with LAME (lameenc, one
+    TTS call per chunk). If anything fails (lameenc missing, unexpected WAV
+    format, TTS error), the tool falls back to the previous behavior: MP3
+    synthesized by the API, Xing fix, no normalization. The result dict
+    carries a "normalization" field describing what happened.
 
     text: full TTS text, plain text with real accented characters.
     filename: MP3 name in the repo, e.g. riepilogo-newsletter-2026-12-05.mp3
@@ -598,8 +715,15 @@ def podcast_episode_from_text(
     if not filename.endswith(".mp3"):
         raise RuntimeError("episode filename must end with .mp3")
     voice = (voice_id or "").strip() or TTS_DEFAULT_VOICE
-    audio, duration = _mp3_xing_fix(_tts_synthesize(text, voice))
-    return _publish_episode(filename, title, pub_date, description, audio, duration)
+    try:
+        audio, duration, norm_info = _tts_synthesize_normalized(text, voice)
+    except Exception as e:
+        # Mai bloccare la pubblicazione: fallback senza normalizzazione.
+        audio, duration = _mp3_xing_fix(_tts_synthesize(text, voice))
+        norm_info = {"normalized": False, "fallback_reason": str(e)[:300]}
+    result = _publish_episode(filename, title, pub_date, description, audio, duration)
+    result["normalization"] = norm_info
+    return result
 
 
 

@@ -1,2 +1,3 @@
 fastmcp>=2.3
 requests>=2.31
+lameenc>=1.8
