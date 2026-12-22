@@ -381,10 +381,20 @@ def _tts_synthesize_normalized(text: str, voice: str) -> tuple[bytes, int, dict]
     mp3 = _pcm_encode_mp3(pcm_all, sample_rate, channels)
     total_samples = len(pcm_all) // (2 * channels)
     duration = int(round(total_samples / sample_rate))
+    # lameenc non scrive l'header Xing: lo aggiungiamo con _mp3_xing_fix,
+    # come nel percorso MP3 dell'API. Se non applicabile (es. MPEG-1),
+    # tieni l'MP3 di LAME e la durata calcolata sul PCM.
+    xing = False
+    try:
+        mp3, duration = _mp3_xing_fix(mp3)
+        xing = True
+    except Exception:
+        pass
     info = {"normalized": True, "peak_db_before": round(peak, 2),
             "gain_db": round(gain_db, 2), "target_db": NORM_TARGET_DB,
             "sample_rate": sample_rate, "channels": channels,
-            "bitrate_kbps": NORM_MP3_BITRATE * channels}
+            "bitrate_kbps": NORM_MP3_BITRATE * channels,
+            "xing_header": xing}
     return mp3, duration, info
 
 
@@ -429,9 +439,12 @@ def _mp3_xing_fix(data: bytes) -> tuple[bytes, int]:
     best = min((b for b in BR_MPEG2.values() if 72 * b * 1000 // sr >= 29),
                key=lambda b: abs(b * 1000 - avg_bps))
     br_i = [k for k, v in BR_MPEG2.items() if v == best][0]
+    sr_i = [k for k, v in SR_MPEG2.items() if v == sr][0]
     fl = 72 * best * 1000 // sr
     frame = bytearray(fl)
-    frame[0:4] = bytes([0xFF, 0xF3, (br_i << 4), 0xC4])
+    # l'indice di sample rate nel header del frame Xing deve essere quello
+    # reale del flusso (prima era fisso 0 = 22050 Hz, errato a 24000 Hz)
+    frame[0:4] = bytes([0xFF, 0xF3, (br_i << 4) | (sr_i << 2), 0xC4])
     frame[13:17] = b"Xing"
     frame[17:21] = (3).to_bytes(4, "big")
     frame[21:25] = frames.to_bytes(4, "big")
